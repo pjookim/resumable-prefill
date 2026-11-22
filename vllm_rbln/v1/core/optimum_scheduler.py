@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -121,6 +123,9 @@ class RBLNOptimumScheduler(Scheduler):
             raise ValueError("chunk-resumable prefill (VLLM_RBLN_PREFILL_RESUME_K>0) "
                              "requires --no-enable-prefix-caching")
         self._resume_streak = 0
+        # [experiments] admission cap, re-read from VLLM_RBLN_ADMIT_CAP_FILE
+        # whenever the engine is idle (default: max_num_seqs).
+        self._admit_cap = self.max_num_running_reqs
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens
@@ -336,7 +341,7 @@ class RBLNOptimumScheduler(Scheduler):
                                       * (time.time() - r.arrival_time)))(left)
             best = min(pool, key=left) if pool else None
             newcomer = None
-            room = len(self.running) < self.max_num_running_reqs
+            room = len(self.running) < self._admit_cap
             # fcfs: finish the pool, then admit the oldest waiting request.
             # sjf: finish the pool, then admit the shortest waiting prompt.
             # srpt: a waiting prompt may preempt the pool at a chunk boundary
@@ -366,7 +371,7 @@ class RBLNOptimumScheduler(Scheduler):
         if admit and not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting = create_request_queue(self.policy)
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
-                if len(self.running) == self.max_num_running_reqs:
+                if len(self.running) >= self._admit_cap:
                     break
                 request_queue = self._select_waiting_queue_for_scheduling()
                 assert request_queue is not None
@@ -738,3 +743,60 @@ class RBLNOptimumScheduler(Scheduler):
 
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
+
+
+# [experiments] engine event log (VLLM_RBLN_EVENT_LOG, JSON lines): request
+# enqueue, first admission (with the admission cap) and running-set size.
+_EVENT_LOG = os.environ.get("VLLM_RBLN_EVENT_LOG", "")
+_ADMIT_CAP_FILE = os.environ.get("VLLM_RBLN_ADMIT_CAP_FILE", "")
+_event_file = None
+
+
+def _emit(*data):
+    global _event_file
+    if _event_file is None:
+        _event_file = open(_EVENT_LOG, "a", buffering=1)
+    print(json.dumps(data, separators=(",", ":")), file=_event_file)
+
+
+def _occupancy(self):
+    n = len(self.running)
+    if getattr(self, "_event_n", None) != n:
+        _emit("occ", time.monotonic(), n)
+        self._event_n = n
+
+
+_base_add_request = RBLNOptimumScheduler.add_request
+_base_schedule = RBLNOptimumScheduler.schedule
+_base_update_from_output = RBLNOptimumScheduler.update_from_output
+
+
+def _add_request(self, request, *args, **kwargs):
+    if _ADMIT_CAP_FILE and not self.running and not self.waiting:
+        with open(_ADMIT_CAP_FILE) as f:
+            self._admit_cap = int(f.read())
+    if _EVENT_LOG:
+        _emit("enqueue", time.monotonic(), request.request_id)
+    return _base_add_request(self, request, *args, **kwargs)
+
+
+def _schedule(self):
+    out = _base_schedule(self)
+    if _EVENT_LOG:
+        stamp = time.monotonic()
+        for req in out.scheduled_new_reqs:
+            _emit("admit", stamp, req.req_id, self._admit_cap)
+        _occupancy(self)
+    return out
+
+
+def _update_from_output(self, *args, **kwargs):
+    result = _base_update_from_output(self, *args, **kwargs)
+    if _EVENT_LOG:
+        _occupancy(self)
+    return result
+
+
+RBLNOptimumScheduler.add_request = _add_request
+RBLNOptimumScheduler.schedule = _schedule
+RBLNOptimumScheduler.update_from_output = _update_from_output
