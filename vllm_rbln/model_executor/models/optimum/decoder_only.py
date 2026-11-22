@@ -15,6 +15,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.models.interfaces import SupportsLoRA
 
+from vllm_rbln import prefill_resume
 from vllm_rbln.logger import init_logger
 
 from .base import ModelInputForRBLN, version_error
@@ -67,6 +68,18 @@ class RBLNOptimumForCausalLM(
                     model_input.cached_lengths,
                     block_tables,
                 )
+            if (prefill_resume.ENABLED
+                    and kwargs["input_ids"].shape[-1] > prefill_resume.CHUNK):
+                # Chunk-resumable prefill: run the first chunk now and keep the
+                # generator; the runner resumes it one chunk per step.
+                gen = prefill_resume.prefill_chunks_text(
+                    self.model.prefill_decoder, kwargs["input_ids"],
+                    kwargs["cache_position"], kwargs["block_tables"])
+                first = next(gen)
+                if first is None:  # chunks remain
+                    self.__dict__.setdefault("resume_generators", {})[
+                        model_input.running_requests_ids[0]] = gen
+                return first
             return self.model.prefill_decoder(**kwargs).logits
         else:
             self.model.decoder = self.model.decoders[padded_batch_size]

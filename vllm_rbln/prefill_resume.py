@@ -96,3 +96,35 @@ def prefill_chunks(runtime, embeddings, cache_positions, position_embeddings,
             out=outputs[i],
         )
         yield logits if final else None
+
+
+def prefill_chunks_text(runtime, input_ids, cache_position, block_tables):
+    """Text decoder-only prefill graph: the same per-chunk loop as optimum-rbln's
+    RBLNRuntimeModel.prefill_forward (no attention mask, LoRA or local
+    attention), one graph call per yield -- None after every chunk but the
+    last, the logits after the last. The KV cache matches a whole prefill."""
+    from optimum.rbln.utils.runtime_utils import RBLNPytorchRuntime
+
+    config = _validate(runtime)
+    inputs = runtime.inputs_embeddings_if_needed(input_ids, None)
+    table, local, external = runtime.page_table_manager.get_block_tables_if_needed(
+        runtime.batch_size, cache_position, phase=runtime.phase,
+        block_tables=block_tables,
+    )
+    if not external:
+        raise ValueError("expected a caller-owned KV block table")
+    inputs, cache_position, _, _, position_embed, _, query_length, _ = (
+        runtime._prepare_prefill_inputs(inputs, cache_position, None, None, None))
+    outputs, logits, _ = runtime._prepare_prefill_outputs(query_length, None)
+    width = config.prefill_chunk_size
+    for i, left in enumerate(range(0, query_length, width)):
+        final = left + width >= query_length
+        query_position = torch.tensor((query_length - 1) % width if final else width - 1,
+                                      dtype=torch.int16)
+        RBLNPytorchRuntime.forward(
+            runtime, inputs[:, left:left + width], cache_position[:, left:left + width],
+            table, local,
+            None if position_embed is None else position_embed[:, :, :, left:left + width, :],
+            query_position, None, None, None, out=outputs[i],
+        )
+        yield logits if final else None
