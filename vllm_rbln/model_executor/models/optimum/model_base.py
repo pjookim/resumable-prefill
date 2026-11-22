@@ -209,10 +209,21 @@ class RBLNOptimumModelBase(nn.Module):
                             "Disaggregation is not supported for this model."
                         )
                     rbln_overrides["_load_visual_runtime"] = False
+                if envs.VLLM_RBLN_SKIP_VISUAL_RUNTIME:
+                    # Text-only serving of a vision-language artifact: do not
+                    # create the vision encoder runtimes (no device memory).
+                    rbln_overrides["visual"] = dict(
+                        rbln_overrides.get("visual", {}), create_runtimes=False
+                    )
                 model = model_cls.from_pretrained(
                     valid_path,
                     rbln_config=rbln_overrides,
                 )
+                if envs.VLLM_RBLN_SKIP_VISUAL_RUNTIME:
+                    assert all(
+                        type(rt).__name__ == "UnavailableRuntime"
+                        for rt in model.visual.model
+                    )
                 self.vllm_config.model_config.model = valid_path
         else:
             assert not self._is_ec_producer_only(), (

@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_USE_DEVICE_TENSOR: bool = False
     VLLM_RBLN_DISABLE_OFFLOAD: bool = False
     VLLM_RBLN_COMPILE_ONLY: bool = False
+    VLLM_RBLN_SKIP_VISUAL_RUNTIME: bool = False
 
 
 def get_num_devices_per_local_rank() -> int:
@@ -341,6 +342,14 @@ environment_variables = {
     "VLLM_RBLN_COMPILE_ONLY": (
         lambda: (
             os.environ.get("VLLM_RBLN_COMPILE_ONLY", "False").lower() in ("true", "1")
+        )
+    ),
+    # Serve a vision-language artifact as text-only: the vision encoder
+    # runtimes are not created, so they take no device memory.
+    "VLLM_RBLN_SKIP_VISUAL_RUNTIME": (
+        lambda: (
+            os.environ.get("VLLM_RBLN_SKIP_VISUAL_RUNTIME", "False").lower()
+            in ("true", "1")
         )
     ),
 }
