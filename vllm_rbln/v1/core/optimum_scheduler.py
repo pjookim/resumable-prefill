@@ -115,6 +115,11 @@ class RBLNOptimumScheduler(Scheduler):
         # Chunk-resumable prefill: admitted requests with prefill chunks left,
         # and the number of prefill steps since the last decode step.
         self._resume_pool: list[Request] = []
+        if prefill_resume.ENABLED and self.cache_config.enable_prefix_caching:
+            # Cached prefixes would let the scheduler's token count and the
+            # chunk generator disagree, and could expose uncomputed KV blocks.
+            raise ValueError("chunk-resumable prefill (VLLM_RBLN_PREFILL_RESUME_K>0) "
+                             "requires --no-enable-prefix-caching")
         self._resume_streak = 0
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
@@ -720,8 +725,11 @@ class RBLNOptimumScheduler(Scheduler):
             preempted_blocks,
             len(request.output_token_ids),
         )
-        if request in self._resume_pool:  # its KV is freed: restart its prefill from chunk 0 on re-admission
-            self._resume_pool.remove(request)
+        if prefill_resume.ENABLED:
+            # A preempted request would be re-prefilled with its output tokens
+            # while a chunk generator may still hold its freed KV block.
+            raise RuntimeError("preemption is not supported with chunk-resumable "
+                               "prefill; use max_num_seqs <= number of KV blocks")
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         request.num_preemptions += 1
