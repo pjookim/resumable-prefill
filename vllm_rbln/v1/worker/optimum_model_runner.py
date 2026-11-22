@@ -70,6 +70,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 
 import vllm_rbln.rbln_envs as envs
+from vllm_rbln import prefill_resume
 from vllm_rbln.logger import init_logger
 from vllm_rbln.model_executor.model_loader.rbln_model_loader import get_optimum_model
 from vllm_rbln.model_executor.models.optimum import ModelInputForRBLN
@@ -256,6 +257,8 @@ class RBLNOptimumModelRunner(
         # Ephemeral state transferred
         # between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
+        # Chunk-resumable prefill: request id -> chunks done, while suspended.
+        self._resume_chunks: dict[str, int] = {}
 
         # EC role flags — ec_transfer_config is static, so cache once.
         ec_cfg = getattr(self.vllm_config, "ec_transfer_config", None)
@@ -309,6 +312,10 @@ class RBLNOptimumModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        if prefill_resume.ENABLED:
+            done, output = self._resume_chunk_step(scheduler_output)
+            if done:
+                return output
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         with record_function_or_nullcontext("rbln_model_runner: preprocess"):
             # with self.synchronize_input_prep():
@@ -369,6 +376,9 @@ class RBLNOptimumModelRunner(
                 else:
                     with capture_ctx as model_reports:
                         hidden_states = self.model(model_input)
+                        if hidden_states is None:  # first chunk of a longer prefill
+                            self._resume_chunks[model_input.running_requests_ids[0]] = 1
+                            return self._resume_partial_output()
                 if (
                     envs.VLLM_RBLN_METRICS
                     and self.model_performance_tracker is not None
@@ -402,6 +412,43 @@ class RBLNOptimumModelRunner(
             ec_connector_output=ec_connector_output,
         )
         return None
+
+    def _resume_partial_output(self) -> ModelRunnerOutput:
+        """Output of a non-final prefill chunk: no token is sampled."""
+        ids = self.input_batch.req_ids.copy()
+        assert len(ids) == 1
+        return ModelRunnerOutput(req_ids=ids, req_id_to_index={ids[0]: 0},
+                                 sampled_token_ids=[[]])
+
+    def _resume_chunk_step(self, scheduler_output) -> tuple[bool, ModelRunnerOutput | None]:
+        """Run the next chunk of a suspended prefill if this step schedules
+        one. Returns (handled, output)."""
+        chunks = self._resume_chunks
+        gens = getattr(self.model, "resume_generators", {})
+        for rid in [r for r in chunks if r in scheduler_output.finished_req_ids]:
+            chunks.pop(rid)
+            gens.pop(rid, None)
+        ids = list(scheduler_output.num_scheduled_tokens)
+        if not (len(ids) == 1 and ids[0] in chunks
+                and not scheduler_output.scheduled_new_reqs):
+            return False, None
+        rid = ids[0]
+        assert self.execute_model_state is None
+        self._update_states(scheduler_output)
+        hidden_states = next(gens[rid])
+        chunks[rid] += 1
+        if hidden_states is None:
+            return True, self._resume_partial_output()
+        chunks.pop(rid)
+        gens.pop(rid)
+        sample_hidden_states = hidden_states.clone()
+        hidden_states = hidden_states.squeeze(1)
+        self.execute_model_state = ExecuteModelState(
+            scheduler_output=scheduler_output,
+            logits=self.model.compute_logits(hidden_states, None),
+            hidden_states=hidden_states, sample_hidden_states=sample_hidden_states,
+            is_prompt=True, ec_connector_output=None)
+        return True, None
 
     def mask_block_table(
         self,

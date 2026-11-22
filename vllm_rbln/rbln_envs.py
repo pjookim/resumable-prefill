@@ -57,6 +57,8 @@ if TYPE_CHECKING:
     VLLM_RBLN_DISABLE_OFFLOAD: bool = False
     VLLM_RBLN_COMPILE_ONLY: bool = False
     VLLM_RBLN_SKIP_VISUAL_RUNTIME: bool = False
+    VLLM_RBLN_PREFILL_RESUME_K: int = 0
+    VLLM_RBLN_PREFILL_CHUNK: int = 256
 
 
 def get_num_devices_per_local_rank() -> int:
@@ -351,6 +353,16 @@ environment_variables = {
             os.environ.get("VLLM_RBLN_SKIP_VISUAL_RUNTIME", "False").lower()
             in ("true", "1")
         )
+    ),
+    # Chunk-resumable prefill: prefill chunks run in a row before one decode
+    # step is yielded. 0 keeps the stock whole-prompt prefill.
+    "VLLM_RBLN_PREFILL_RESUME_K": (
+        lambda: int(os.environ.get("VLLM_RBLN_PREFILL_RESUME_K", "0"))
+    ),
+    # Token width of one prefill chunk; must equal the compiled graph's
+    # prefill_chunk_size.
+    "VLLM_RBLN_PREFILL_CHUNK": (
+        lambda: int(os.environ.get("VLLM_RBLN_PREFILL_CHUNK", "256"))
     ),
 }
 

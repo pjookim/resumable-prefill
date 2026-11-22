@@ -31,6 +31,8 @@ from vllm.model_executor.models.qwen2_vl import (
     Qwen2VLVideoPixelInputs,
 )
 
+from vllm_rbln import prefill_resume
+
 from .base import ModelInputForRBLN
 from .model_base import (
     RBLNOptimumDecoderMixin,
@@ -283,6 +285,15 @@ class RBLNOptimumQwenVLForConditionalGeneration(
         block_tables = kwargs.pop("block_tables")
 
         if is_prompt:
+            if (prefill_resume.ENABLED
+                    and prefill_params["inputs_embeds"].shape[1] > prefill_resume.CHUNK):
+                # Chunk-resumable prefill: run the first chunk now and keep the
+                # generator; the runner resumes it one chunk per step.
+                gen = _prefill_chunks(self.model, prefill_params, block_tables)
+                first = next(gen)
+                if first is None:  # chunks remain
+                    self.__dict__.setdefault("resume_generators", {})[cur_request_id] = gen
+                return first
             logits = self.model.prefill_decoder(
                 **prefill_params,
                 block_tables=block_tables,
@@ -631,3 +642,14 @@ class RBLNOptimumQwen3VLMoeForConditionalGeneration(
     """
 
     pass
+
+
+def _prefill_chunks(model, params: dict, block_tables):
+    """Chunk generator over the static prefill graph (absolute positions)."""
+    dtype = model.rbln_config.dtype
+    embeddings = params["inputs_embeds"].to(dtype)
+    positions = torch.arange(embeddings.shape[1], dtype=torch.int32).view(1, -1)
+    yield from prefill_resume.prefill_chunks(
+        model.prefill_decoder, embeddings, positions,
+        params["position_embed"].to(dtype), block_tables,
+    )

@@ -43,6 +43,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
+from vllm_rbln import prefill_resume
 from vllm_rbln.logger import init_logger
 from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
 
@@ -111,6 +112,10 @@ class RBLNOptimumScheduler(Scheduler):
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
+        # Chunk-resumable prefill: admitted requests with prefill chunks left,
+        # and the number of prefill steps since the last decode step.
+        self._resume_pool: list[Request] = []
+        self._resume_streak = 0
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens
@@ -308,8 +313,39 @@ class RBLNOptimumScheduler(Scheduler):
 
         self.kv_cache_manager.new_step_starts()
 
+        # Chunk-resumable prefill: either run one chunk of a suspended prefill,
+        # admit a new request (its first chunk), or yield a decode step after
+        # RESUME_K prefill steps in a row.
+        pool = [r for r in self._resume_pool
+                if not r.is_finished() and r.num_computed_tokens < r.num_prompt_tokens]
+        self._resume_pool = pool
+        suspended = {r.request_id for r in pool}
+        streak = self._resume_streak
+        chunk_req, admit = None, not prefill_resume.ENABLED
+        yield_decode = (prefill_resume.ENABLED and streak >= prefill_resume.RESUME_K
+                        and any(r.request_id not in suspended for r in self.running))
+        if prefill_resume.ENABLED and not yield_decode:
+            left = prefill_resume.chunks_left
+            best = min(pool, key=left) if pool else None
+            newcomer = None
+            room = len(self.running) < self.max_num_running_reqs
+            if self.waiting and room and not pool:  # FCFS: finish the pool first
+                queue = list(self.waiting)
+                newcomer = queue[0]
+            if newcomer is not None and (best is None or left(newcomer) < left(best)):
+                admit = True
+            elif best is not None:
+                chunk_req = best
+                num_new_tokens = min(prefill_resume.CHUNK,
+                                     best.num_prompt_tokens - best.num_computed_tokens)
+                scheduled_running_reqs.append(best)
+                req_to_new_blocks[best.request_id] = self.kv_cache_manager.empty_kv_cache_blocks
+                num_scheduled_tokens[best.request_id] = num_new_tokens
+                token_budget -= num_new_tokens
+                req_index = 1  # this step runs one chunk only: skip the decode rows
+
         # First, schedule the WAITING requests.
-        if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+        if admit and not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting = create_request_queue(self.policy)
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
@@ -429,6 +465,9 @@ class RBLNOptimumScheduler(Scheduler):
                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
                     request_id
                 )
+                if prefill_resume.ENABLED and num_new_tokens > prefill_resume.CHUNK:
+                    self._resume_pool.append(request)  # runs its first chunk now
+                    num_new_tokens = prefill_resume.CHUNK
                 num_scheduled_tokens[request.request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
@@ -452,6 +491,9 @@ class RBLNOptimumScheduler(Scheduler):
         if req_index == 0:
             while req_index < len(self.running) and token_budget > 0:
                 request = self.running[req_index]
+                if request.request_id in suspended:  # suspended prefill: not a decode row
+                    req_index += 1
+                    continue
                 num_new_tokens = 1
                 num_new_tokens = min(num_new_tokens, token_budget)
 
@@ -625,6 +667,7 @@ class RBLNOptimumScheduler(Scheduler):
         # self._update_after_schedule(scheduler_output)
 
         self._pending_free_mm_hashes = []
+        self._resume_streak = streak + 1 if scheduled_new_reqs or chunk_req is not None else 0
         return scheduler_output
 
     def _free_request(self, request: Request, delay_free_blocks: bool = False):
