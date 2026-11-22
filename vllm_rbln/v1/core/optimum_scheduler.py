@@ -516,11 +516,26 @@ class RBLNOptimumScheduler(Scheduler):
             if step_skipped_waiting:
                 self.skipped_waiting.prepend_requests(step_skipped_waiting)
 
+        # [experiments] bucket-aware decode: when DECODE_CAP < ready rows <=
+        # DECODE_CAPMAX, decode only DECODE_CAP of them (least recently decoded
+        # first) so the step uses the smaller graph; the rest go next step.
+        cap_pick = None
+        if req_index == 0 and _DECODE_CAP:  # decode steps only
+            rows = [r for r in self.running if r.request_id not in suspended]
+            if _DECODE_CAP < len(rows) <= _DECODE_CAPMAX:
+                last = self.__dict__.setdefault("_cap_last_decoded", {})
+                rows.sort(key=lambda r: (last.get(r.request_id, -1.0), r.arrival_time))
+                cap_pick = {r.request_id for r in rows[:_DECODE_CAP]}
+                if _DECODE_CAP_DELAY:  # cost control: make the small step cost the large one
+                    time.sleep(_DECODE_CAP_DELAY)
         # Next, schedule the RUNNING requests.
         if req_index == 0:
             while req_index < len(self.running) and token_budget > 0:
                 request = self.running[req_index]
                 if request.request_id in suspended:  # suspended prefill: not a decode row
+                    req_index += 1
+                    continue
+                if cap_pick is not None and request.request_id not in cap_pick:
                     req_index += 1
                     continue
                 num_new_tokens = 1
@@ -593,8 +608,13 @@ class RBLNOptimumScheduler(Scheduler):
                 req_to_new_blocks[request_id] = new_blocks
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                self.__dict__.setdefault("_cap_last_decoded", {})[request_id] = time.time()
                 req_index += 1
 
+        # A capped step must schedule every picked row, else padding could
+        # write a deferred row's KV block.
+        assert cap_pick is None or sum(
+            r.request_id in cap_pick for r in scheduled_running_reqs) == len(cap_pick)
         # [skip] speculative decoding, encoder-related tasks
 
         # Check if the scheduling constraints are satisfied.
@@ -756,6 +776,10 @@ class RBLNOptimumScheduler(Scheduler):
 _EVENT_LOG = os.environ.get("VLLM_RBLN_EVENT_LOG", "")
 # [experiments] stock baseline that admits the shortest waiting prompt first.
 _STOCK_SJF = os.environ.get("VLLM_RBLN_STOCK_SJF", "0") == "1"
+# [experiments] bucket-aware decode (0 = off).
+_DECODE_CAP = int(os.environ.get("VLLM_RBLN_DECODE_CAP", "0"))
+_DECODE_CAPMAX = int(os.environ.get("VLLM_RBLN_DECODE_CAPMAX", "26"))
+_DECODE_CAP_DELAY = float(os.environ.get("VLLM_RBLN_DECODE_CAP_DELAY", "0"))
 _ADMIT_CAP_FILE = os.environ.get("VLLM_RBLN_ADMIT_CAP_FILE", "")
 _event_file = None
 
