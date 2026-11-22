@@ -32,6 +32,7 @@ CHUNK: int = envs.VLLM_RBLN_PREFILL_CHUNK  # must equal the graph's prefill_chun
 ENABLED: bool = RESUME_K > 0
 ORDER: str = envs.VLLM_RBLN_PREFILL_ORDER  # srpt | sjf | fcfs
 assert ORDER in ("srpt", "sjf", "fcfs"), ORDER
+AGING: float = envs.VLLM_RBLN_PREFILL_AGING  # chunks of priority per second waited
 
 
 def chunks_left(request) -> int:

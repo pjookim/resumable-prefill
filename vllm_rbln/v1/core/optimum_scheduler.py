@@ -326,6 +326,9 @@ class RBLNOptimumScheduler(Scheduler):
                         and any(r.request_id not in suspended for r in self.running))
         if prefill_resume.ENABLED and not yield_decode:
             left = prefill_resume.chunks_left
+            if prefill_resume.AGING:  # starvation guard: each second waited counts as AGING chunks
+                left = (lambda base: (lambda r: base(r) - prefill_resume.AGING
+                                      * (time.time() - r.arrival_time)))(left)
             best = min(pool, key=left) if pool else None
             newcomer = None
             room = len(self.running) < self.max_num_running_reqs

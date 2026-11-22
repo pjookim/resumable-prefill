@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_PREFILL_CHUNK: int = 256
     VLLM_RBLN_PREFILL_PAD_RULE: bool = True
     VLLM_RBLN_PREFILL_ORDER: str = "srpt"
+    VLLM_RBLN_PREFILL_AGING: float = 4.0
 
 
 def get_num_devices_per_local_rank() -> int:
@@ -376,6 +377,11 @@ environment_variables = {
     # chunks left, may preempt at a chunk boundary), sjf or fcfs.
     "VLLM_RBLN_PREFILL_ORDER": (
         lambda: os.environ.get("VLLM_RBLN_PREFILL_ORDER", "srpt").lower()
+    ),
+    # Aging for the prefill order: each second a request has waited lowers
+    # its key by this many chunks (0 = pure order, risks starving long prompts).
+    "VLLM_RBLN_PREFILL_AGING": (
+        lambda: float(os.environ.get("VLLM_RBLN_PREFILL_AGING", "4.0"))
     ),
 }
 
