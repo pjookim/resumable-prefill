@@ -421,6 +421,10 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
                     padded_batch_size = select_bucket_size(
                         request_nums, self.decoder_batch_sizes
                     )
+                    if os.environ.get("VLLM_RBLN_FORCE_MAX_DECODE_BUCKET") == "1":
+                        # [experiments] geometry control: every decode step
+                        # uses the largest decode graph.
+                        padded_batch_size = max(self.decoder_batch_sizes)
 
             input_ids, cache_position, block_tables = self.pad_decoder_items(
                 input_ids,

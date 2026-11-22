@@ -368,6 +368,12 @@ class RBLNOptimumScheduler(Scheduler):
                 admit = True
 
         # First, schedule the WAITING requests.
+        if _STOCK_SJF and len(self.waiting) > 1:  # [experiments] baseline: shortest prompt admitted first
+            _queue = list(self.waiting)
+            _short = min(_queue, key=lambda r: r.num_prompt_tokens)
+            if _short is not _queue[0]:
+                self.waiting.remove_request(_short)
+                self.waiting.prepend_request(_short)
         if admit and not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting = create_request_queue(self.policy)
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
@@ -748,6 +754,8 @@ class RBLNOptimumScheduler(Scheduler):
 # [experiments] engine event log (VLLM_RBLN_EVENT_LOG, JSON lines): request
 # enqueue, first admission (with the admission cap) and running-set size.
 _EVENT_LOG = os.environ.get("VLLM_RBLN_EVENT_LOG", "")
+# [experiments] stock baseline that admits the shortest waiting prompt first.
+_STOCK_SJF = os.environ.get("VLLM_RBLN_STOCK_SJF", "0") == "1"
 _ADMIT_CAP_FILE = os.environ.get("VLLM_RBLN_ADMIT_CAP_FILE", "")
 _event_file = None
 
