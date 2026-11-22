@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_PREFILL_PAD_RULE: bool = True
     VLLM_RBLN_PREFILL_ORDER: str = "srpt"
     VLLM_RBLN_PREFILL_AGING: float = 4.0
+    VLLM_RBLN_STEP_LOG: str = ""
 
 
 def get_num_devices_per_local_rank() -> int:
@@ -383,6 +384,8 @@ environment_variables = {
     "VLLM_RBLN_PREFILL_AGING": (
         lambda: float(os.environ.get("VLLM_RBLN_PREFILL_AGING", "4.0"))
     ),
+    # Path of a per-model-call timing log (empty = off).
+    "VLLM_RBLN_STEP_LOG": lambda: os.environ.get("VLLM_RBLN_STEP_LOG", ""),
 }
 
 

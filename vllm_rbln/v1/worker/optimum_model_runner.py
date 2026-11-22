@@ -259,6 +259,8 @@ class RBLNOptimumModelRunner(
         self.execute_model_state: ExecuteModelState | None = None
         # Chunk-resumable prefill: request id -> chunks done, while suspended.
         self._resume_chunks: dict[str, int] = {}
+        self._step_log = (open(envs.VLLM_RBLN_STEP_LOG, "a", buffering=1)
+                          if envs.VLLM_RBLN_STEP_LOG else None)
 
         # EC role flags — ec_transfer_config is static, so cache once.
         ec_cfg = getattr(self.vllm_config, "ec_transfer_config", None)
@@ -376,6 +378,9 @@ class RBLNOptimumModelRunner(
                 else:
                     with capture_ctx as model_reports:
                         hidden_states = self.model(model_input)
+                        self._log_step(model_start_time,
+                                       "P" if model_input.is_prompt else "D",
+                                       len(num_scheduled_tokens_np))
                         if hidden_states is None:  # first chunk of a longer prefill
                             self._resume_chunks[model_input.running_requests_ids[0]] = 1
                             return self._resume_partial_output()
@@ -413,6 +418,16 @@ class RBLNOptimumModelRunner(
         )
         return None
 
+    def _log_step(self, start: float, kind: str, rows: int) -> None:
+        """VLLM_RBLN_STEP_LOG: one line per model call -- start, end
+        (perf_counter), kind (P prefill/first chunk, T resumed chunk, D decode),
+        rows, padding-rule saturations so far, suspended prefills."""
+        if self._step_log is None:
+            return
+        print(start, time.perf_counter(), kind, rows,
+              getattr(self.model, "resume_pad_saturated", 0),
+              len(self._resume_chunks), file=self._step_log)
+
     def _resume_partial_output(self) -> ModelRunnerOutput:
         """Output of a non-final prefill chunk: no token is sampled."""
         ids = self.input_batch.req_ids.copy()
@@ -440,8 +455,10 @@ class RBLNOptimumModelRunner(
         rid = ids[0]
         assert self.execute_model_state is None
         self._update_states(scheduler_output)
+        start = time.perf_counter()
         hidden_states = next(gens[rid])
         chunks[rid] += 1
+        self._log_step(start, "T", 1)
         if hidden_states is None:
             return True, self._resume_partial_output()
         chunks.pop(rid)
