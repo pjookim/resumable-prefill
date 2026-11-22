@@ -431,6 +431,11 @@ class RBLNOptimumModelRunner(
         ids = list(scheduler_output.num_scheduled_tokens)
         if not (len(ids) == 1 and ids[0] in chunks
                 and not scheduler_output.scheduled_new_reqs):
+            # Normal step: tell the padding rule where each suspended prefill's
+            # KV block is and its next unwritten position.
+            self.model.resume_paused = [
+                (self.requests[r].block_ids[0][0] - 1, n * prefill_resume.CHUNK)
+                for r, n in chunks.items()]
             return False, None
         rid = ids[0]
         assert self.execute_model_state is None

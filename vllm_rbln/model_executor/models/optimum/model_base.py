@@ -366,7 +366,27 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
                 padding_blocks = self.available_blocks[
                     ~torch.isin(self.available_blocks, block_tables.flatten())
                 ]
-            padded_block_tables[mask] = padding_blocks[0]
+            # Padding address rule for suspended prefills: a padding row must
+            # not write into the KV block of a suspended prefill below its next
+            # unwritten position. Prefer blocks no suspended prefill holds;
+            # if none is left, point one padding row at each suspended block's
+            # next unwritten position (which its next chunk overwrites).
+            paused = getattr(self, "resume_paused", None) or []  # [(block, next position)]
+            if paused and dummy_block is None and envs.VLLM_RBLN_PREFILL_PAD_RULE:
+                held = torch.tensor([b for b, _ in paused], dtype=padding_blocks.dtype)
+                free = padding_blocks[~torch.isin(padding_blocks, held)]
+                if len(free):
+                    padding_blocks = free
+                else:
+                    rows = torch.nonzero(mask[:, 0]).flatten().tolist()
+                    assert len(rows) <= len(paused), (len(rows), len(paused))
+                    for row, (block, position) in zip(rows, paused):
+                        padded_block_tables[row] = block
+                        padded_position_ids[row] = position
+                    self.resume_pad_saturated = getattr(self, "resume_pad_saturated", 0) + 1
+                    mask = torch.zeros_like(mask)
+            if torch.any(mask):
+                padded_block_tables[mask] = padding_blocks[0]
         return padded_input_ids, padded_position_ids, padded_block_tables
 
     def preprocess_for_decoder(

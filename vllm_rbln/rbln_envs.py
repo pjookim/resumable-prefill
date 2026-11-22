@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_SKIP_VISUAL_RUNTIME: bool = False
     VLLM_RBLN_PREFILL_RESUME_K: int = 0
     VLLM_RBLN_PREFILL_CHUNK: int = 256
+    VLLM_RBLN_PREFILL_PAD_RULE: bool = True
 
 
 def get_num_devices_per_local_rank() -> int:
@@ -363,6 +364,12 @@ environment_variables = {
     # prefill_chunk_size.
     "VLLM_RBLN_PREFILL_CHUNK": (
         lambda: int(os.environ.get("VLLM_RBLN_PREFILL_CHUNK", "256"))
+    ),
+    # Padding address rule for decode padding rows while prefills are
+    # suspended (keeps their written KV intact). Disable only for ablation.
+    "VLLM_RBLN_PREFILL_PAD_RULE": (
+        lambda: os.environ.get("VLLM_RBLN_PREFILL_PAD_RULE", "1").lower()
+        in ("true", "1")
     ),
 }
 
