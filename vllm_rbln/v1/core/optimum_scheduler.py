@@ -324,7 +324,7 @@ class RBLNOptimumScheduler(Scheduler):
         chunk_req, admit = None, not prefill_resume.ENABLED
         yield_decode = (prefill_resume.ENABLED and streak >= prefill_resume.RESUME_K
                         and any(r.request_id not in suspended for r in self.running))
-        if prefill_resume.ENABLED and not yield_decode:
+        if prefill_resume.ENABLED and not yield_decode and token_budget > 0:
             left = prefill_resume.chunks_left
             if prefill_resume.AGING:  # starvation guard: each second waited counts as AGING chunks
                 left = (lambda base: (lambda r: base(r) - prefill_resume.AGING
@@ -354,6 +354,8 @@ class RBLNOptimumScheduler(Scheduler):
                 num_scheduled_tokens[best.request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 req_index = 1  # this step runs one chunk only: skip the decode rows
+            if chunk_req is None:  # nothing suspended to run: stock admission (also re-checks skipped_waiting)
+                admit = True
 
         # First, schedule the WAITING requests.
         if admit and not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
@@ -718,6 +720,8 @@ class RBLNOptimumScheduler(Scheduler):
             preempted_blocks,
             len(request.output_token_ids),
         )
+        if request in self._resume_pool:  # its KV is freed: restart its prefill from chunk 0 on re-admission
+            self._resume_pool.remove(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         request.num_preemptions += 1

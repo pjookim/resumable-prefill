@@ -440,7 +440,8 @@ class RBLNOptimumModelRunner(
         one. Returns (handled, output)."""
         chunks = self._resume_chunks
         gens = getattr(self.model, "resume_generators", {})
-        for rid in [r for r in chunks if r in scheduler_output.finished_req_ids]:
+        gone = scheduler_output.finished_req_ids | (scheduler_output.preempted_req_ids or set())
+        for rid in [r for r in chunks if r in gone]:  # preempted: freed KV must leave the padding rule's list
             chunks.pop(rid)
             gens.pop(rid, None)
         ids = list(scheduler_output.num_scheduled_tokens)
