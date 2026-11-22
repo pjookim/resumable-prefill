@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     VLLM_RBLN_PREFILL_RESUME_K: int = 0
     VLLM_RBLN_PREFILL_CHUNK: int = 256
     VLLM_RBLN_PREFILL_PAD_RULE: bool = True
+    VLLM_RBLN_PREFILL_ORDER: str = "srpt"
 
 
 def get_num_devices_per_local_rank() -> int:
@@ -370,6 +371,11 @@ environment_variables = {
     "VLLM_RBLN_PREFILL_PAD_RULE": (
         lambda: os.environ.get("VLLM_RBLN_PREFILL_PAD_RULE", "1").lower()
         in ("true", "1")
+    ),
+    # Which prefill runs next with chunk-resumable prefill: srpt (fewest
+    # chunks left, may preempt at a chunk boundary), sjf or fcfs.
+    "VLLM_RBLN_PREFILL_ORDER": (
+        lambda: os.environ.get("VLLM_RBLN_PREFILL_ORDER", "srpt").lower()
     ),
 }
 

@@ -329,10 +329,18 @@ class RBLNOptimumScheduler(Scheduler):
             best = min(pool, key=left) if pool else None
             newcomer = None
             room = len(self.running) < self.max_num_running_reqs
-            if self.waiting and room and not pool:  # FCFS: finish the pool first
+            # fcfs: finish the pool, then admit the oldest waiting request.
+            # sjf: finish the pool, then admit the shortest waiting prompt.
+            # srpt: a waiting prompt may preempt the pool at a chunk boundary
+            #       when it has fewer chunks left than every suspended prefill.
+            order = prefill_resume.ORDER
+            if self.waiting and room and (order == "srpt" or not pool):
                 queue = list(self.waiting)
-                newcomer = queue[0]
+                newcomer = queue[0] if order == "fcfs" else min(queue, key=left)
             if newcomer is not None and (best is None or left(newcomer) < left(best)):
+                if newcomer is not queue[0]:  # the admission loop takes the queue head
+                    self.waiting.remove_request(newcomer)
+                    self.waiting.prepend_request(newcomer)
                 admit = True
             elif best is not None:
                 chunk_req = best

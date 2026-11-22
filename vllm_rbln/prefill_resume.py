@@ -30,6 +30,8 @@ import vllm_rbln.rbln_envs as envs
 RESUME_K: int = envs.VLLM_RBLN_PREFILL_RESUME_K  # 0 = stock behaviour
 CHUNK: int = envs.VLLM_RBLN_PREFILL_CHUNK  # must equal the graph's prefill_chunk_size
 ENABLED: bool = RESUME_K > 0
+ORDER: str = envs.VLLM_RBLN_PREFILL_ORDER  # srpt | sjf | fcfs
+assert ORDER in ("srpt", "sjf", "fcfs"), ORDER
 
 
 def chunks_left(request) -> int:
