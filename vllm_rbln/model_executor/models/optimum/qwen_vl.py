@@ -31,7 +31,9 @@ from vllm.model_executor.models.qwen2_vl import (
     Qwen2VLVideoPixelInputs,
 )
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
@@ -282,9 +284,11 @@ class RBLNOptimumQwenVLForConditionalGeneration(
                 if lazy is not None:
                     prefill_params, fill = lazy
             if fill is None:
-                prefill_params = self.preprocess_prefill(
-                    input_ids, attention_mask, image_input, video_input
-                )
+                has_vision = image_input is not None or video_input is not None
+                with _VISION_LOCK if has_vision else nullcontext():
+                    prefill_params = self.preprocess_prefill(
+                        input_ids, attention_mask, image_input, video_input
+                    )
 
             if finished_requests_ids:
                 for request_id in finished_requests_ids:
@@ -615,6 +619,8 @@ class RBLNOptimumQwen3VLForConditionalGeneration(
     certain methods are overridden to exclude it from the model inputs.
     """
 
+    supports_prefill_resume = True
+
     def _build_prefill_params(self, preprocess_outputs: tuple) -> dict:
         # deepstack_embeds
         # [1, 3, num_patches, embedding_dim] -> [3, num_patches, embedding_dim]
@@ -710,17 +716,17 @@ def _vision_units(model, input_ids, image_input, video_input):
 
 
 def _encode(visual, rows, grid):
-    with torch.inference_mode():  # thread-local: the worker thread needs its own
+    with _VISION_LOCK, torch.inference_mode():  # inference_mode is thread-local
         return visual(rows, grid_thw=grid)
 
 
 _VISION_POOL = None
+_VISION_LOCK = threading.Lock()  # one caller of the vision runtime at a time
 
 
 def submit_vision(adapter, request):
     """Async vision: encode every window of a request from its arrival on.
-    One worker thread = one vision device, FIFO across requests. (The short
-    stock path still calls the encoder on the main thread: do not mix.)"""
+    One worker thread = one vision device, FIFO across requests."""
     global _VISION_POOL
     features = [(f.modality, f.data) for f in request.mm_features if f.data is not None]
     if not features or request.num_prompt_tokens <= prefill_resume.CHUNK:

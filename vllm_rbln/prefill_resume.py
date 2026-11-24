@@ -16,9 +16,18 @@
 
 The stock scheduler runs a whole prompt (every chunk of the static prefill
 graph) in one step, so decode rows wait for the longest prefill. Here a long
-prefill runs one chunk per step: after RESUME_K chunks in a row the scheduler
-yields one decode step, and a suspended prefill resumes at the next chunk
-boundary. The static graphs are unchanged.
+prefill runs one chunk per step: after BUDGET_S seconds of prefill steps (or,
+with BUDGET_S = 0, after RESUME_K steps) the scheduler yields one decode step,
+and a suspended prefill resumes at the next chunk boundary. The budget is
+checked before a chunk starts, so a decode gap can reach budget + one chunk
+(+ its vision windows) + one decode step. The next prefill is the one with the
+fewest chunks left, minus AGING chunks per second since arrival: a fixed virtual
+deadline, arrival + chunks left / AGING. Padding rows of a decode step never
+write below a suspended prefill's next position (VLLM_RBLN_PREFILL_PAD_RULE).
+The static graphs are unchanged.
+
+Requires: one KV block per request, FCFS policy, no prefix caching, no
+preemption, and a supported adapter (checked at startup).
 
 Settings are read once at import (the scheduler reads them every step).
 """
@@ -64,7 +73,22 @@ def _validate(runtime):
     if config.prefill_chunk_size != CHUNK:
         raise ValueError(f"VLLM_RBLN_PREFILL_CHUNK={CHUNK} but the prefill graph "
                          f"chunk is {config.prefill_chunk_size}")
+    if config.kvcache_block_size != config.max_seq_len:
+        # The padding rule tracks one KV block per suspended prefill.
+        raise ValueError("chunk-resumable prefill needs one KV block per request "
+                         f"(kvcache_block_size {config.kvcache_block_size} != "
+                         f"max_seq_len {config.max_seq_len})")
     return config
+
+
+def check_model(model):
+    """Load-time guard: an adapter that does not run prefill through the chunk
+    generators would run the whole prompt in the first step while the scheduler
+    still counts chunks, and emit wrong tokens silently."""
+    if not getattr(model, "supports_prefill_resume", False):
+        raise ValueError("chunk-resumable prefill (VLLM_RBLN_PREFILL_RESUME_K>0) "
+                         f"does not support {type(model).__name__}")
+    _validate(model.model.prefill_decoder)
 
 
 def prefill_chunks(runtime, embeddings, cache_positions, position_embeddings,

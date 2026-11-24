@@ -27,6 +27,8 @@ logger = init_logger(__name__)
 class RBLNOptimumForCausalLM(
     RBLNOptimumModelBase, RBLNOptimumDecoderMixin, SupportsLoRA
 ):
+    supports_prefill_resume = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,

@@ -278,6 +278,8 @@ class RBLNOptimumModelRunner(
     def load_model(self) -> None:
         with set_current_vllm_config(self.vllm_config, check_compile=False):
             self.model = get_optimum_model(vllm_config=self.vllm_config)
+        if prefill_resume.ENABLED:
+            prefill_resume.check_model(self.model)
         self.use_optimum_lora = getattr(self.model.model.rbln_config, "use_lora", None)
         if self.lora_config and not self.use_optimum_lora:
             raise RuntimeError(
@@ -464,6 +466,7 @@ class RBLNOptimumModelRunner(
             return True, self._resume_partial_output()
         chunks.pop(rid)
         gens.pop(rid)
+        prefill_resume.VISION_JOBS.pop(rid, None)  # vision outputs are in the KV now
         sample_hidden_states = hidden_states.clone()
         hidden_states = hidden_states.squeeze(1)
         self.execute_model_state = ExecuteModelState(

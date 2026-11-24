@@ -122,6 +122,10 @@ class RBLNOptimumScheduler(Scheduler):
             # chunk generator disagree, and could expose uncomputed KV blocks.
             raise ValueError("chunk-resumable prefill (VLLM_RBLN_PREFILL_RESUME_K>0) "
                              "requires --no-enable-prefix-caching")
+        if prefill_resume.ENABLED and self.scheduler_config.policy != "fcfs":
+            # A priority heap reorders the head the chunk scheduler picked.
+            raise ValueError("chunk-resumable prefill (VLLM_RBLN_PREFILL_RESUME_K>0) "
+                             "requires --scheduling-policy fcfs")
         self._resume_streak = 0
         self._pace_holds = 0
         self._resume_t0 = 0.
@@ -371,7 +375,8 @@ class RBLNOptimumScheduler(Scheduler):
                     usable, queue, hold = ready, ready_queue, True
             best = min(usable, key=left) if usable else None
             newcomer = None
-            room = len(self.running) < self._admit_cap
+            room = (len(self.running) < self._admit_cap
+                    and self._pause_state == PauseState.UNPAUSED)  # PAUSED_NEW: drain the pool
             # fcfs: finish the pool, then admit the oldest waiting request.
             # sjf: finish the pool, then admit the shortest waiting prompt.
             # srpt: a waiting prompt may preempt the pool at a chunk boundary
@@ -637,7 +642,8 @@ class RBLNOptimumScheduler(Scheduler):
                 req_to_new_blocks[request_id] = new_blocks
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
-                self.__dict__.setdefault("_cap_last_decoded", {})[request_id] = time.time()
+                if _DECODE_CAP:
+                    self.__dict__.setdefault("_cap_last_decoded", {})[request_id] = time.time()
                 req_index += 1
 
         # A capped step must schedule every picked row, else padding could
