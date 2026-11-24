@@ -62,6 +62,11 @@ if TYPE_CHECKING:
     VLLM_RBLN_PREFILL_PAD_RULE: bool = True
     VLLM_RBLN_PREFILL_ORDER: str = "srpt"
     VLLM_RBLN_PREFILL_AGING: float = 4.0
+    VLLM_RBLN_PREFILL_BUDGET_S: float = 0.0
+    VLLM_RBLN_PREFILL_PACE: float = 0.0
+    VLLM_RBLN_PREFILL_PACE_MARGIN_S: float = 0.18
+    VLLM_RBLN_PREFILL_LAZY_VISION: bool = False
+    VLLM_RBLN_PREFILL_ASYNC_VISION: bool = False
     VLLM_RBLN_STEP_LOG: str = ""
 
 
@@ -383,6 +388,33 @@ environment_variables = {
     # its key by this many chunks (0 = pure order, risks starving long prompts).
     "VLLM_RBLN_PREFILL_AGING": (
         lambda: float(os.environ.get("VLLM_RBLN_PREFILL_AGING", "4.0"))
+    ),
+    # Time budget of prefill steps in a row before a decode step is yielded
+    # (seconds, measured at the scheduler; 0 = count RESUME_K steps instead).
+    # Modality-independent: a step that also encodes vision windows costs more.
+    "VLLM_RBLN_PREFILL_BUDGET_S": (
+        lambda: float(os.environ.get("VLLM_RBLN_PREFILL_BUDGET_S", "0"))
+    ),
+    # Also yield a decode step when a reader consuming PACE token/s would run
+    # out of delivered tokens within PACE_MARGIN_S (0 = off).
+    "VLLM_RBLN_PREFILL_PACE": (
+        lambda: float(os.environ.get("VLLM_RBLN_PREFILL_PACE", "0"))
+    ),
+    "VLLM_RBLN_PREFILL_PACE_MARGIN_S": (
+        lambda: float(os.environ.get("VLLM_RBLN_PREFILL_PACE_MARGIN_S", "0.18"))
+    ),
+    # Qwen3-VL: encode each image / video frame group just before the first
+    # prefill chunk that reads it, instead of all of them in the first step.
+    "VLLM_RBLN_PREFILL_LAZY_VISION": (
+        lambda: os.environ.get("VLLM_RBLN_PREFILL_LAZY_VISION", "0").lower()
+        in ("true", "1")
+    ),
+    # With LAZY_VISION: a worker thread encodes a request's windows from its
+    # arrival on (the vision graph should be on its own device), and the
+    # scheduler skips a prefill whose next chunk still waits for a window.
+    "VLLM_RBLN_PREFILL_ASYNC_VISION": (
+        lambda: os.environ.get("VLLM_RBLN_PREFILL_ASYNC_VISION", "0").lower()
+        in ("true", "1")
     ),
     # Path of a per-model-call timing log (empty = off).
     "VLLM_RBLN_STEP_LOG": lambda: os.environ.get("VLLM_RBLN_STEP_LOG", ""),

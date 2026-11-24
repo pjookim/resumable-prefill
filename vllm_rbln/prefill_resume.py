@@ -33,11 +33,25 @@ ENABLED: bool = RESUME_K > 0
 ORDER: str = envs.VLLM_RBLN_PREFILL_ORDER  # srpt | sjf | fcfs
 assert ORDER in ("srpt", "sjf", "fcfs"), ORDER
 AGING: float = envs.VLLM_RBLN_PREFILL_AGING  # chunks of priority per second waited
+BUDGET_S: float = envs.VLLM_RBLN_PREFILL_BUDGET_S  # 0 = yield after RESUME_K steps
+PACE: float = envs.VLLM_RBLN_PREFILL_PACE  # reader token/s; 0 = off
+PACE_MARGIN_S: float = envs.VLLM_RBLN_PREFILL_PACE_MARGIN_S  # one chunk + one decode step
+LAZY_VISION: bool = envs.VLLM_RBLN_PREFILL_LAZY_VISION
+ASYNC_VISION: bool = envs.VLLM_RBLN_PREFILL_ASYNC_VISION
+VISION_SUBMIT = None  # set by the model adapter: submit_vision(request), same process as the scheduler
+VISION_JOBS: dict = {}  # request id -> [(future, first token position)] in prompt order
 
 
 def chunks_left(request) -> int:
     """Remaining prefill chunks of a scheduler request."""
     return -(-(request.num_prompt_tokens - request.num_computed_tokens) // CHUNK)
+
+
+def vision_blocked(request) -> bool:
+    """True if the request's next chunk reads a vision window still encoding."""
+    end = request.num_computed_tokens + CHUNK
+    return any(pos < end and not job.done()
+               for job, pos in VISION_JOBS.get(request.request_id, ()))
 
 
 def _validate(runtime):
@@ -54,11 +68,15 @@ def _validate(runtime):
 
 
 def prefill_chunks(runtime, embeddings, cache_positions, position_embeddings,
-                   block_table):
+                   block_table, visual_pos_mask=None, deepstack_embeds=None, fill=None):
     """Run a prompt one graph call per chunk; yield None after every chunk but
     the last, and the logits after the last. Immutable inputs are prepared once,
     and absolute positions are kept, so the KV cache is identical to a whole
-    prefill."""
+    prefill. Qwen3-VL side inputs (visual_pos_mask [1, T], deepstack_embeds
+    [layers, T, hidden]) are sliced per chunk like the stock prefill loop;
+    without them image tokens would lose their deepstack features.
+    fill(end, embeddings, deepstack_embeds), if given, runs before each chunk
+    and must write the vision features of every token before `end` in place."""
     from optimum.rbln.utils.runtime_utils import RBLNPytorchRuntime
 
     config = _validate(runtime)
@@ -71,28 +89,38 @@ def prefill_chunks(runtime, embeddings, cache_positions, position_embeddings,
     width = config.prefill_chunk_size
     tokens = embeddings.shape[1]
     last = ((tokens - 1) // width) * width
-    tail_inputs, tail_positions, _, _, tail_rope, padding, *_ = (
-        runtime._prepare_prefill_inputs(
-            embeddings[:, last:], cache_positions[:, last:],
-            position_embed=position_embeddings[:, :, :, last:, :],
-        ))
     outputs, logits, _ = runtime._prepare_prefill_outputs(tokens)
-    visual = torch.zeros(1, width, dtype=torch.bool)
-    deepstack = torch.zeros(runtime.num_deepstack_layers, width,
-                            embeddings.shape[-1], dtype=embeddings.dtype)
+    padded = last + width
+    text_only = visual_pos_mask is None or deepstack_embeds is None
+    if text_only:  # one chunk of zeros, reused (a whole-prompt buffer is 800 MB at 32K)
+        no_visual = torch.zeros(1, width, dtype=torch.bool)
+        no_deepstack = torch.zeros(runtime.num_deepstack_layers, width,
+                                   embeddings.shape[-1], dtype=embeddings.dtype)
+    else:  # pad to whole chunks with False / 0, as the stock loop does
+        visual_pos_mask = torch.nn.functional.pad(
+            visual_pos_mask.to(torch.bool), (0, padded - tokens), value=False)
+        deepstack_embeds = torch.nn.functional.pad(
+            deepstack_embeds.to(embeddings.dtype), (0, 0, 0, padded - tokens), value=0)
     full_index = torch.tensor(width - 1, dtype=torch.int16)
     last_index = torch.tensor((tokens - 1) % width, dtype=torch.int16)
     for i, left in enumerate(range(0, tokens, width)):
         final = left == last
+        if fill is not None:  # lazy vision: encode the windows this chunk reads
+            fill(left + width, embeddings, deepstack_embeds)
         if final:
-            inputs, positions, rope = tail_inputs, tail_positions + padding, tail_rope
+            inputs, positions, _, _, rope, padding, *_ = runtime._prepare_prefill_inputs(
+                embeddings[:, last:], cache_positions[:, last:],
+                position_embed=position_embeddings[:, :, :, last:, :])
+            positions = positions + padding
         else:
             inputs = embeddings[:, left:left + width]
             positions = cache_positions[:, left:left + width]
             rope = position_embeddings[:, :, :, left:left + width, :]
         RBLNPytorchRuntime.forward(
             runtime, inputs, positions, table, rope,
-            last_index if final else full_index, visual, deepstack,
+            last_index if final else full_index,
+            no_visual if text_only else visual_pos_mask[:, left:left + width],
+            no_deepstack if text_only else deepstack_embeds[:, left:left + width].contiguous(),
             out=outputs[i],
         )
         yield logits if final else None

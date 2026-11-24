@@ -123,6 +123,9 @@ class RBLNOptimumScheduler(Scheduler):
             raise ValueError("chunk-resumable prefill (VLLM_RBLN_PREFILL_RESUME_K>0) "
                              "requires --no-enable-prefix-caching")
         self._resume_streak = 0
+        self._pace_holds = 0
+        self._resume_t0 = 0.
+        self._pace: dict[str, tuple[int, float]] = {}  # request id -> (tokens seen, reader runs dry at)
         # [experiments] admission cap, re-read from VLLM_RBLN_ADMIT_CAP_FILE
         # whenever the engine is idle (default: max_num_seqs).
         self._admit_cap = self.max_num_running_reqs
@@ -332,14 +335,41 @@ class RBLNOptimumScheduler(Scheduler):
         suspended = {r.request_id for r in pool}
         streak = self._resume_streak
         chunk_req, admit = None, not prefill_resume.ENABLED
-        yield_decode = (prefill_resume.ENABLED and streak >= prefill_resume.RESUME_K
+        now = time.monotonic()
+        if prefill_resume.BUDGET_S:  # time budget: wall time of the prefill steps run since the streak began
+            spent = streak > 0 and now - self._resume_t0 >= prefill_resume.BUDGET_S
+        else:
+            spent = streak >= prefill_resume.RESUME_K
+        if prefill_resume.PACE:
+            due = self._earliest_due(now, suspended)
+            spent = spent or (streak > 0 and due < now + prefill_resume.PACE_MARGIN_S)
+        if _REQ_YIELD:  # [experiments] baseline: one decode step after each whole prefill, never inside one
+            spent = streak > 0 and not pool
+            if prefill_resume.PACE and not pool:  # strong control: start a whole prefill only if every reader's buffer covers it
+                todo = [r for r in self.waiting if not prefill_resume.vision_blocked(r)]
+                if todo:
+                    n = prefill_resume.chunks_left(min(todo, key=lambda r: prefill_resume.chunks_left(r)
+                                                       - prefill_resume.AGING * (time.time() - r.arrival_time)))
+                    whole = n * 0.0664 + 2.7e-6 * prefill_resume.CHUNK * n * (n - 1) / 2  # E318 chunk cost by depth
+                    self._pace_holds = self._pace_holds + 1 if due < now + whole and self._pace_holds < 400 else 0
+                    spent = spent or self._pace_holds > 0
+        yield_decode = (prefill_resume.ENABLED and spent
                         and any(r.request_id not in suspended for r in self.running))
         if prefill_resume.ENABLED and not yield_decode and token_budget > 0:
             left = prefill_resume.chunks_left
             if prefill_resume.AGING:  # starvation guard: each second waited counts as AGING chunks
                 left = (lambda base: (lambda r: base(r) - prefill_resume.AGING
                                       * (time.time() - r.arrival_time)))(left)
-            best = min(pool, key=left) if pool else None
+            usable, queue = pool, list(self.waiting)
+            hold = False  # async vision: a prefill waits for the encoder
+            if prefill_resume.VISION_JOBS:
+                ready = [r for r in pool if not prefill_resume.vision_blocked(r)]
+                ready_queue = [r for r in queue if not prefill_resume.vision_blocked(r)]
+                blocked = len(ready) < len(pool) or len(ready_queue) < len(queue)
+                decodable = any(r.request_id not in suspended for r in self.running)
+                if blocked and (decodable or ready or ready_queue):
+                    usable, queue, hold = ready, ready_queue, True
+            best = min(usable, key=left) if usable else None
             newcomer = None
             room = len(self.running) < self._admit_cap
             # fcfs: finish the pool, then admit the oldest waiting request.
@@ -347,11 +377,10 @@ class RBLNOptimumScheduler(Scheduler):
             # srpt: a waiting prompt may preempt the pool at a chunk boundary
             #       when it has fewer chunks left than every suspended prefill.
             order = prefill_resume.ORDER
-            if self.waiting and room and (order == "srpt" or not pool):
-                queue = list(self.waiting)
+            if queue and room and (order == "srpt" or not pool):
                 newcomer = queue[0] if order == "fcfs" else min(queue, key=left)
             if newcomer is not None and (best is None or left(newcomer) < left(best)):
-                if newcomer is not queue[0]:  # the admission loop takes the queue head
+                if newcomer is not next(iter(self.waiting)):  # the admission loop takes the queue head
                     self.waiting.remove_request(newcomer)
                     self.waiting.prepend_request(newcomer)
                 admit = True
@@ -364,7 +393,7 @@ class RBLNOptimumScheduler(Scheduler):
                 num_scheduled_tokens[best.request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 req_index = 1  # this step runs one chunk only: skip the decode rows
-            if chunk_req is None:  # nothing suspended to run: stock admission (also re-checks skipped_waiting)
+            if chunk_req is None and not hold:  # nothing suspended to run: stock admission (also re-checks skipped_waiting)
                 admit = True
 
         # First, schedule the WAITING requests.
@@ -717,9 +746,19 @@ class RBLNOptimumScheduler(Scheduler):
 
         self._pending_free_mm_hashes = []
         self._resume_streak = streak + 1 if scheduled_new_reqs or chunk_req is not None else 0
+        if self._resume_streak == 1:
+            self._resume_t0 = now
         return scheduler_output
 
+    def add_request(self, request: Request) -> None:
+        super().add_request(request)
+        if (prefill_resume.ASYNC_VISION and request.mm_features
+                and prefill_resume.VISION_SUBMIT is not None):
+            prefill_resume.VISION_SUBMIT(request)
+
     def _free_request(self, request: Request, delay_free_blocks: bool = False):
+        for job, _ in prefill_resume.VISION_JOBS.pop(request.request_id, ()):
+            job.cancel()
         # Capture mm hashes and notify the EC connector before super()
         # tears the request down — base._free_blocks deletes self.requests[id]
         # so we can't recover mm_features afterwards.
@@ -770,12 +809,27 @@ class RBLNOptimumScheduler(Scheduler):
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
 
+    def _earliest_due(self, now: float, suspended: set[str]) -> float:
+        """Earliest time a reader (PACE token/s from its first token) runs out of delivered tokens."""
+        seen: dict[str, tuple[int, float]] = {}
+        for r in self.running:
+            n = r.num_output_tokens
+            if r.request_id in suspended or n == 0:
+                continue
+            had, due = self._pace.get(r.request_id, (0, now))
+            if n > had:
+                due = max(due, now) + (n - had) / prefill_resume.PACE
+            seen[r.request_id] = (n, due)
+        self._pace = seen
+        return min((d for _, d in seen.values()), default=float("inf"))
+
 
 # [experiments] engine event log (VLLM_RBLN_EVENT_LOG, JSON lines): request
 # enqueue, first admission (with the admission cap) and running-set size.
 _EVENT_LOG = os.environ.get("VLLM_RBLN_EVENT_LOG", "")
 # [experiments] stock baseline that admits the shortest waiting prompt first.
 _STOCK_SJF = os.environ.get("VLLM_RBLN_STOCK_SJF", "0") == "1"
+_REQ_YIELD = os.environ.get("VLLM_RBLN_PREFILL_REQ_YIELD", "0") == "1"
 # [experiments] bucket-aware decode (0 = off).
 _DECODE_CAP = int(os.environ.get("VLLM_RBLN_DECODE_CAP", "0"))
 _DECODE_CAPMAX = int(os.environ.get("VLLM_RBLN_DECODE_CAPMAX", "26"))

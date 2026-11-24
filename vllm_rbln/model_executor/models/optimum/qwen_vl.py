@@ -31,6 +31,10 @@ from vllm.model_executor.models.qwen2_vl import (
     Qwen2VLVideoPixelInputs,
 )
 
+from concurrent.futures import ThreadPoolExecutor
+
+from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
 from vllm_rbln import prefill_resume
 
 from .base import ModelInputForRBLN
@@ -66,6 +70,8 @@ class RBLNOptimumQwenVLForConditionalGeneration(
     ) -> None:
         super().__init__(vllm_config=vllm_config)
         self.rope_deltas: dict = dict()
+        if prefill_resume.ASYNC_VISION:
+            prefill_resume.VISION_SUBMIT = lambda request: submit_vision(self, request)
         if self._is_ec_producer_only():
             return
         assert self.kv_block_adapter is not None
@@ -268,9 +274,17 @@ class RBLNOptimumQwenVLForConditionalGeneration(
             cur_request_id = running_requests_ids[0]
             attention_mask = torch.ones_like(input_ids)
 
-            prefill_params = self.preprocess_prefill(
-                input_ids, attention_mask, image_input, video_input
-            )
+            fill = None
+            if (prefill_resume.ENABLED and prefill_resume.LAZY_VISION
+                    and input_ids.shape[1] > prefill_resume.CHUNK):
+                lazy = _lazy_vision(self.model, input_ids, image_input, video_input,
+                                    prefill_resume.VISION_JOBS.get(cur_request_id))
+                if lazy is not None:
+                    prefill_params, fill = lazy
+            if fill is None:
+                prefill_params = self.preprocess_prefill(
+                    input_ids, attention_mask, image_input, video_input
+                )
 
             if finished_requests_ids:
                 for request_id in finished_requests_ids:
@@ -289,7 +303,7 @@ class RBLNOptimumQwenVLForConditionalGeneration(
                     and prefill_params["inputs_embeds"].shape[1] > prefill_resume.CHUNK):
                 # Chunk-resumable prefill: run the first chunk now and keep the
                 # generator; the runner resumes it one chunk per step.
-                gen = _prefill_chunks(self.model, prefill_params, block_tables)
+                gen = _prefill_chunks(self.model, prefill_params, block_tables, fill)
                 first = next(gen)
                 if first is None:  # chunks remain
                     self.__dict__.setdefault("resume_generators", {})[cur_request_id] = gen
@@ -644,7 +658,7 @@ class RBLNOptimumQwen3VLMoeForConditionalGeneration(
     pass
 
 
-def _prefill_chunks(model, params: dict, block_tables):
+def _prefill_chunks(model, params: dict, block_tables, fill=None):
     """Chunk generator over the static prefill graph (absolute positions)."""
     dtype = model.rbln_config.dtype
     embeddings = params["inputs_embeds"].to(dtype)
@@ -652,4 +666,105 @@ def _prefill_chunks(model, params: dict, block_tables):
     yield from prefill_resume.prefill_chunks(
         model.prefill_decoder, embeddings, positions,
         params["position_embed"].to(dtype), block_tables,
+        params.get("visual_pos_mask"), params.get("deepstack_embeds"), fill,
     )
+
+
+def _vision_units(model, input_ids, image_input, video_input):
+    """(preprocess args with zero placeholders, [(pixel rows, grid, token
+    positions)] in prompt order) for one Qwen3-VL prompt; one unit = one
+    vision-graph call (an image or a video frame group). None = stock path."""
+    visual = getattr(model, "visual", None)
+    if visual is None or not hasattr(visual, "deepstack_visual_indexes"):
+        return None
+    cfg = model.config
+    dtype = model.rbln_config.dtype
+    hidden = cfg.text_config.hidden_size
+    layers = len(visual.deepstack_visual_indexes)
+    merge = visual.spatial_merge_size ** 2
+    args = dict(input_ids=input_ids, attention_mask=torch.ones_like(input_ids))
+    units = []
+    for kind, token_id, inp, pixel_key in (
+            ("image", cfg.image_token_id, image_input, "pixel_values"),
+            ("video", cfg.video_token_id, video_input, "pixel_values_videos")):
+        if inp is None:
+            continue
+        if inp.get("type") != pixel_key:  # cached embeddings: stock path
+            return None
+        grid, pixels = inp[f"{kind}_grid_thw"], inp[pixel_key]
+        pos = (input_ids[0] == token_id).nonzero().squeeze(1)
+        args[f"{kind}_grid_thw"] = grid
+        args[f"{kind}_embeds"] = torch.zeros(len(pos), hidden, dtype=dtype)
+        args[f"deepstack_{kind}_embeds"] = [torch.zeros(len(pos), hidden, dtype=dtype)] * layers
+        row = tok = 0
+        for t, h, w in grid.tolist():
+            for _ in range(t):
+                units.append((pixels[row:row + h * w], torch.tensor([[1, h, w]]),
+                              pos[tok:tok + h * w // merge]))
+                row, tok = row + h * w, tok + h * w // merge
+        assert row == pixels.shape[0] and tok == len(pos), (kind, row, tok)
+    if not units:
+        return None
+    units.sort(key=lambda u: int(u[2][0]))
+    return args, units
+
+
+def _encode(visual, rows, grid):
+    with torch.inference_mode():  # thread-local: the worker thread needs its own
+        return visual(rows, grid_thw=grid)
+
+
+_VISION_POOL = None
+
+
+def submit_vision(adapter, request):
+    """Async vision: encode every window of a request from its arrival on.
+    One worker thread = one vision device, FIFO across requests. (The short
+    stock path still calls the encoder on the main thread: do not mix.)"""
+    global _VISION_POOL
+    features = [(f.modality, f.data) for f in request.mm_features if f.data is not None]
+    if not features or request.num_prompt_tokens <= prefill_resume.CHUNK:
+        return
+    kwargs = {}
+    for _, _, batch in group_and_batch_mm_kwargs(features, device="cpu", pin_memory=False):
+        kwargs.update(batch)
+    built = _vision_units(
+        adapter.model, torch.tensor([list(request.prompt_token_ids)]),
+        adapter._parse_and_validate_image_input(**kwargs),
+        adapter._parse_and_validate_video_input(**kwargs))
+    if built is None:
+        return
+    if _VISION_POOL is None:
+        _VISION_POOL = ThreadPoolExecutor(1, thread_name_prefix="rbln-vision")
+    prefill_resume.VISION_JOBS[request.request_id] = [
+        (_VISION_POOL.submit(_encode, adapter.model.visual, rows, grid), int(pos[0]))
+        for rows, grid, pos in built[1]]
+
+
+def _lazy_vision(model, input_ids, image_input, video_input, jobs=None):
+    """Qwen3-VL prefill inputs with zero placeholders where vision features go,
+    plus fill(end, embeddings, deepstack) that encodes each image / video frame
+    group (one vision-graph call each, as the stock encoder loop does) just
+    before the first chunk that reads its tokens, or waits for its async job.
+    None = use the stock path."""
+    built = _vision_units(model, input_ids, image_input, video_input)
+    if built is None:
+        return None
+    args, units = built
+    if jobs is not None:
+        assert len(jobs) == len(units), (len(jobs), len(units))
+        units = [(job, None, pos) for (job, _), (_, _, pos) in zip(jobs, units)]
+    visual = model.visual
+    out = model._preprocess_prefill(**args)
+    deepstack = out[4].squeeze(0) if out[4] is not None else None
+    params = dict(inputs_embeds=out[0], position_embed=out[1], rope_deltas=out[2],
+                  visual_pos_mask=out[3], deepstack_embeds=deepstack)
+
+    def fill(end, embeddings, deepstack_embeds):
+        while units and int(units[0][2][0]) < end:
+            rows, grid, pos = units.pop(0)
+            embeds, features = rows.result() if grid is None else visual(rows, grid_thw=grid)
+            embeddings[0, pos] = embeds.to(embeddings.dtype)
+            for layer, feature in enumerate(features):
+                deepstack_embeds[layer, pos] = feature.to(deepstack_embeds.dtype)
+    return params, fill
