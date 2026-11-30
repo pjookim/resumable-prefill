@@ -382,7 +382,9 @@ class RBLNOptimumModelRunner(
                         hidden_states = self.model(model_input)
                         self._log_step(model_start_time,
                                        "P" if model_input.is_prompt else "D",
-                                       len(num_scheduled_tokens_np))
+                                       len(num_scheduled_tokens_np),
+                                       model_input.running_requests_ids[0]
+                                       if model_input.is_prompt else "-")
                         if hidden_states is None:  # first chunk of a longer prefill
                             self._resume_chunks[model_input.running_requests_ids[0]] = 1
                             return self._resume_partial_output()
@@ -420,15 +422,18 @@ class RBLNOptimumModelRunner(
         )
         return None
 
-    def _log_step(self, start: float, kind: str, rows: int) -> None:
+    def _log_step(self, start: float, kind: str, rows: int, rid: str = "-") -> None:
         """VLLM_RBLN_STEP_LOG: one line per model call -- start, end
         (perf_counter), kind (P prefill/first chunk, T resumed chunk, D decode),
-        rows, padding-rule saturations so far, suspended prefills."""
+        rows, padding-rule saturations so far, suspended prefills, request id
+        of a prefill step ("-" for decode) and its image count."""
         if self._step_log is None:
             return
+        req = self.requests.get(rid)
         print(start, time.perf_counter(), kind, rows,
               getattr(self.model, "resume_pad_saturated", 0),
-              len(self._resume_chunks), file=self._step_log)
+              len(self._resume_chunks), rid,
+              len(getattr(req, "mm_features", None) or ()), file=self._step_log)
 
     def _resume_partial_output(self) -> ModelRunnerOutput:
         """Output of a non-final prefill chunk: no token is sampled."""
@@ -461,7 +466,7 @@ class RBLNOptimumModelRunner(
         start = time.perf_counter()
         hidden_states = next(gens[rid])
         chunks[rid] += 1
-        self._log_step(start, "T", 1)
+        self._log_step(start, "T", 1, rid)
         if hidden_states is None:
             return True, self._resume_partial_output()
         chunks.pop(rid)
